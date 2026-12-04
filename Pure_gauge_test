@@ -1,0 +1,631 @@
+# =========================================================================
+# BSSN 2+1 AXISYMMETRIC (WITHOUT TWIST) - PURE GAUGE WAVE TEST (AUDITED)
+# Spherical Polar Coordinates (r, theta) | Chebyshev (r) + Parity Fourier (theta)
+# =========================================================================
+import os
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+
+pasta_atual = os.path.dirname(os.path.abspath(__file__))
+pasta_resultados = os.path.join(pasta_atual, "Resultados_2D_PureGauge")
+os.makedirs(pasta_resultados, exist_ok=True)
+
+# ---------------------------------------------------------
+# 1. PARÂMETROS DA SIMULAÇÃO E DA DEFORMAÇÃO DE PURE GAUGE
+# ---------------------------------------------------------
+p = 28              # Ordem espectral radial (Nr = p + 1)
+N_th = 16           # Pontos de colocação em theta in (0, pi)
+L0 = 5.0            # Escala de compactificação radial
+
+tf = 4.0            # Tempo final do teste
+dt = 5.0e-5         # Passo de tempo RK4 dentro da estabilidade CFL de 1/r^2 d_theta^2
+idump = 1000        # Frequência de diagnóstico (a cada 0.05 unidades de tempo)
+
+# Onda de puro gauge \bar{r}(t, r, \theta) = r * [1 + A*sin(w*t) * (r^2/(L0^2+r^2)) * sin^2(\theta)]
+A_gw = 0.05         # Amplitude da deformação de coordenada
+omega_gw = 1.5      # Frequência angular da oscilação de gauge
+
+# ---------------------------------------------------------
+# 2. OPERADORES ESPECTRAIS RADIAIS (r = L0*(1+x)/(1-x))
+# ---------------------------------------------------------
+def construir_operadores_radiais(p_ord, L_scale):
+    N = p_ord + 1
+    i = np.arange(N)
+    x = -np.cos((2.0 * i + 1.0) * np.pi / (2.0 * N))
+    r = L_scale * (1.0 + x) / (1.0 - x)
+
+    T = np.zeros((N, N))
+    dT = np.zeros((N, N))
+    d2T = np.zeros((N, N))
+
+    T[:, 0] = 1.0
+    if N > 1:
+        T[:, 1] = x
+        dT[:, 1] = 1.0
+
+    for n in range(1, N - 1):
+        T[:, n + 1] = 2.0 * x * T[:, n] - T[:, n - 1]
+        dT[:, n + 1] = 2.0 * T[:, n] + 2.0 * x * dT[:, n] - dT[:, n - 1]
+        d2T[:, n + 1] = 4.0 * dT[:, n] + 2.0 * x * d2T[:, n] - d2T[:, n - 1]
+
+    scale = (2.0 / N) * np.ones(N)
+    scale[0] = 1.0 / N
+    Alalpha = scale[:, None] * T.T
+    Phi_al = T
+
+    dx_dr = ((1.0 - x)**2) / (2.0 * L_scale)
+    d2x_dr2 = -((1.0 - x)**3) / (2.0 * (L_scale**2))
+
+    DralphaAl = dx_dr[:, None] * dT
+    DrralphaAl = (dx_dr[:, None]**2) * d2T + d2x_dr2[:, None] * dT
+
+    eta_r = np.arange(1, N + 1) / N
+    filter_r = np.exp(-36.0 * (eta_r**20))
+
+    return r, Phi_al, Alalpha, DralphaAl, DrralphaAl, filter_r
+
+Nr = p + 1
+rcol, Phi_al, Alalpha, DralphaAl, DrralphaAl, filter_r = construir_operadores_radiais(p, L0)
+print(f"Malha 2+1 pronta: Nr = {Nr} (r_min = {rcol[0]:.3e}, r_max = {rcol[-1]:.1f}), N_theta = {N_th}")
+
+# ---------------------------------------------------------
+# 3. OPERADORES ANGULARES COM PARIDADE EXATA NO EIXO (DCT-II / DST-II)
+# ---------------------------------------------------------
+def construir_operadores_theta(N):
+    j = np.arange(N)
+    theta = (j + 0.5) * np.pi / N
+
+    # Campos pares em theta = 0, pi: cos(m * theta), m = 0, ..., N-1
+    m_even = np.arange(N)
+    C_basis = np.cos(theta[:, None] * m_even[None, :])
+    scale_c = (2.0 / N) * np.ones(N)
+    scale_c[0] = 1.0 / N
+    C_inv = scale_c[:, None] * C_basis.T
+    Dt_even = -np.sin(theta[:, None] * m_even[None, :]) * m_even[None, :]
+    Dtt_even = -np.cos(theta[:, None] * m_even[None, :]) * (m_even[None, :]**2)
+
+    # Campos ímpares em theta = 0, pi: sin(m * theta), m = 1, ..., N
+    m_odd = np.arange(1, N + 1)
+    S_basis = np.sin(theta[:, None] * m_odd[None, :])
+    scale_s = (2.0 / N) * np.ones(N)
+    scale_s[-1] = 1.0 / N
+    S_inv = scale_s[:, None] * S_basis.T
+    Dt_odd = np.cos(theta[:, None] * m_odd[None, :]) * m_odd[None, :]
+    Dtt_odd = -np.sin(theta[:, None] * m_odd[None, :]) * (m_odd[None, :]**2)
+
+    eta_th = np.arange(1, N + 1) / N
+    filter_th = np.exp(-36.0 * (eta_th**20))
+
+    return theta, C_basis, C_inv, Dt_even, Dtt_even, S_basis, S_inv, Dt_odd, Dtt_odd, filter_th
+
+theta, C_basis, C_inv, Dt_even, Dtt_even, S_basis, S_inv, Dt_odd, Dtt_odd, filter_th = construir_operadores_theta(N_th)
+
+# Malhas 2D (Nr, N_th)
+R, TH = np.meshgrid(rcol, theta, indexing='ij')
+SIN_TH = np.sin(TH)
+COS_TH = np.cos(TH)
+COT_TH = COS_TH / SIN_TH
+INV_R = 1.0 / R
+INV_R2 = INV_R**2
+INV_SIN2 = 1.0 / (SIN_TH**2)
+
+def deriv_r(F, bg=0.0):
+    coef = Alalpha @ (F - bg)
+    return DralphaAl @ coef, DrralphaAl @ coef
+
+def deriv_th(F, bg=0.0, paridade='even'):
+    if paridade == 'even':
+        coef = (F - bg) @ C_inv.T
+        return coef @ Dt_even.T, coef @ Dtt_even.T
+    else:
+        coef = (F - bg) @ S_inv.T
+        return coef @ Dt_odd.T, coef @ Dtt_odd.T
+
+def derivs_2d(F, bg=0.0, paridade='even'):
+    dr_F, drr_F = deriv_r(F, bg=bg)
+    dt_F, dtt_F = deriv_th(F, bg=bg, paridade=paridade)
+    drt_F, _ = deriv_th(dr_F, bg=0.0, paridade=paridade)
+    return dr_F, dt_F, drr_F, drt_F, dtt_F
+
+def filtrar_campo_2d(F, bg=0.0, paridade='even'):
+    # Filtra apenas os modos de altíssima frequência no espaço espectral 2D
+    c_r = (filter_r[:, None]) * (Alalpha @ (F - bg))
+    F_r = Phi_al @ c_r
+    if paridade == 'even':
+        c_th = (F_r @ C_inv.T) * filter_th[None, :]
+        return bg + (c_th @ C_basis.T)
+    else:
+        c_th = (F_r @ S_inv.T) * filter_th[None, :]
+        return bg + (c_th @ S_basis.T)
+
+# ---------------------------------------------------------
+# 4. SOLUÇÃO ANALÍTICA EXATA DA DEFORMAÇÃO DE PURE GAUGE EM t
+# ---------------------------------------------------------
+def solucao_exata_pure_gauge(t_val):
+    eps = A_gw * np.sin(omega_gw * t_val)
+    deps = A_gw * omega_gw * np.cos(omega_gw * t_val)
+
+    denom = L0**2 + R**2
+    g   = (L0**2) * (R**2) / (denom**2)
+    dg  = 2.0 * (L0**2) * R * (L0**2 - R**2) / (denom**3)
+    d2g = 2.0 * (L0**2) * (L0**4 - 8.0 * (L0**2) * (R**2) + 3.0 * (R**4)) / (denom**4)
+
+    sin2 = SIN_TH**2
+    sincos = SIN_TH * COS_TH
+
+    rbar_over_r = 1.0 + eps * g * sin2
+    rbar_r = 1.0 + eps * (g + R * dg) * sin2
+    rbar_t_over_r = 2.0 * eps * g * sincos
+    rdot_over_r = deps * g * sin2
+
+    dr_rbar_r = eps * (2.0 * dg + R * d2g) * sin2
+    dt_rbar_r = 2.0 * eps * (g + R * dg) * sincos
+    dr_rbar_t_over_r = 2.0 * eps * dg * sincos
+
+    dt_rbar_r_time = deps * (g + R * dg) * sin2
+    dt_rbar_over_r_time = deps * g * sin2
+    dt_rbar_t_over_r_time = 2.0 * deps * g * sincos
+
+    base_chi = rbar_r * (rbar_over_r**2)
+    chi_ex = base_chi**(-2.0 / 3.0)
+
+    dln_base_r = dr_rbar_r / rbar_r + 2.0 * (eps * dg * sin2) / rbar_over_r
+    dln_base_t = dt_rbar_r_time / rbar_r + 2.0 * dt_rbar_over_r_time / rbar_over_r
+
+    dr_chi = -(2.0 / 3.0) * chi_ex * dln_base_r
+    dt_chi_t = -(2.0 / 3.0) * chi_ex * dln_base_t
+
+    h_rr_ex = chi_ex * (rbar_r**2)
+    h_rt_ex = chi_ex * rbar_r * rbar_t_over_r
+    h_tt_ex = chi_ex * (rbar_t_over_r**2 + rbar_over_r**2)
+    h_pp_ex = chi_ex * (rbar_over_r**2)
+
+    dr_hrr = dr_chi * (rbar_r**2) + 2.0 * chi_ex * rbar_r * dr_rbar_r
+    dr_hrt = dr_chi * rbar_r * rbar_t_over_r + chi_ex * (dr_rbar_r * rbar_t_over_r + rbar_r * dr_rbar_t_over_r)
+    dr_htt = dr_chi * (rbar_t_over_r**2 + rbar_over_r**2) + 2.0 * chi_ex * (rbar_t_over_r * dr_rbar_t_over_r + rbar_over_r * eps * dg * sin2)
+    dr_hpp = dr_chi * (rbar_over_r**2) + 2.0 * chi_ex * rbar_over_r * eps * dg * sin2
+
+    dt_hrr_t = dt_chi_t * (rbar_r**2) + 2.0 * chi_ex * rbar_r * dt_rbar_r_time
+    dt_hrt_t = dt_chi_t * rbar_r * rbar_t_over_r + chi_ex * (dt_rbar_r_time * rbar_t_over_r + rbar_r * dt_rbar_t_over_r_time)
+    dt_htt_t = dt_chi_t * (rbar_t_over_r**2 + rbar_over_r**2) + 2.0 * chi_ex * (rbar_t_over_r * dt_rbar_t_over_r_time + rbar_over_r * dt_rbar_over_r_time)
+    dt_hpp_t = dt_chi_t * (rbar_over_r**2) + 2.0 * chi_ex * rbar_over_r * dt_rbar_over_r_time
+
+    alpha_ex = np.ones_like(R)
+    btr_ex = R * rdot_over_r / rbar_r
+    btt_ex = np.zeros_like(R)
+
+    dr_btr = (rdot_over_r + R * deps * dg * sin2) / rbar_r - R * rdot_over_r * dr_rbar_r / (rbar_r**2)
+    dt_btr = R * (2.0 * deps * g * sincos) / rbar_r - R * rdot_over_r * dt_rbar_r / (rbar_r**2)
+    B_div = dr_btr + 2.0 * INV_R * btr_ex
+
+    K_ex = 1.5 * (dt_chi_t - btr_ex * dr_chi) / chi_ex + B_div
+
+    a_rr_ex = 0.5 * (btr_ex * dr_hrr + 2.0 * h_rr_ex * dr_btr - (2.0 / 3.0) * h_rr_ex * B_div - dt_hrr_t)
+    a_rt_ex = 0.5 * (btr_ex * dr_hrt + h_rt_ex * (INV_R * btr_ex + dr_btr) + h_rr_ex * INV_R * dt_btr - (2.0 / 3.0) * h_rt_ex * B_div - dt_hrt_t)
+    a_tt_ex = 0.5 * (btr_ex * dr_htt + 2.0 * h_tt_ex * INV_R * btr_ex + 2.0 * h_rt_ex * INV_R * dt_btr - (2.0 / 3.0) * h_tt_ex * B_div - dt_htt_t)
+    a_pp_ex = 0.5 * (btr_ex * dr_hpp + 2.0 * h_pp_ex * INV_R * btr_ex - (2.0 / 3.0) * h_pp_ex * B_div - dt_hpp_t)
+
+    return alpha_ex, K_ex, chi_ex, h_rr_ex, h_rt_ex, h_tt_ex, h_pp_ex, a_rr_ex, a_rt_ex, a_tt_ex, a_pp_ex, btr_ex, btt_ex
+
+# ---------------------------------------------------------
+# 5. GEOMETRIA CONFORME, CONEXÕES E TENSOR DE RICCI (EQ. 12)
+# ---------------------------------------------------------
+def calcular_geometria(h_rr, h_rt, h_tt, h_pp, lam_r, lam_t):
+    dr_hrr, dt_hrr, drr_hrr, drt_hrr, dtt_hrr = derivs_2d(h_rr, bg=1.0, paridade='even')
+    dr_hrt, dt_hrt, drr_hrt, drt_hrt, dtt_hrt = derivs_2d(h_rt, bg=0.0, paridade='odd')
+    dr_htt, dt_htt, drr_htt, drt_htt, dtt_htt = derivs_2d(h_tt, bg=1.0, paridade='even')
+    dr_hpp, dt_hpp, drr_hpp, drt_hpp, dtt_hpp = derivs_2d(h_pp, bg=1.0, paridade='even')
+
+    dr_lamr = deriv_r(lam_r, bg=0.0)[0]
+    dt_lamr = deriv_th(lam_r, bg=0.0, paridade='even')[0]
+    dr_lamt = deriv_r(lam_t, bg=0.0)[0]
+    dt_lamt = deriv_th(lam_t, bg=0.0, paridade='odd')[0]
+
+    D_det = h_rr * h_tt - h_rt**2
+    h_uu_rr = h_tt / D_det
+    h_uu_rt = -h_rt / D_det
+    h_uu_tt = h_rr / D_det
+    h_uu_pp = 1.0 / h_pp
+
+    # \Delta\Gamma_{ljk}
+    dG_r_rr = 0.5 * dr_hrr
+    dG_r_rt = 0.5 * dt_hrr - h_rt
+    dG_r_tt = R * (dt_hrt + h_rr - h_tt - 0.5 * R * dr_htt)
+    dG_r_pp = R * SIN_TH * (SIN_TH * (h_rr - h_pp - 0.5 * R * dr_hpp) + COS_TH * h_rt)
+
+    dGt_rr = dr_hrt - (0.5 * dt_hrr - h_rt) * INV_R
+    dGt_rt = 0.5 * R * dr_htt
+    dGt_tt = R * (0.5 * dt_htt + h_rt)
+    dGt_pp = R * SIN_TH * (SIN_TH * (h_rt - 0.5 * dt_hpp) + COS_TH * (h_tt - h_pp))
+
+    dG_t_rr = R * dGt_rr
+    dG_t_rt = R * dGt_rt
+    dG_t_tt = R * dGt_tt
+    dG_t_pp = R * dGt_pp
+
+    dG_p_rp = 0.5 * (R**2) * (SIN_TH**2) * dr_hpp
+    dG_p_tp = 0.5 * (R**2) * (SIN_TH**2) * dt_hpp
+
+    # \Delta\Gamma^i_{jk}
+    dGu_r_rr = h_uu_rr * dG_r_rr + h_uu_rt * dGt_rr
+    dGu_r_rt = h_uu_rr * dG_r_rt + h_uu_rt * dGt_rt
+    dGu_r_tt = h_uu_rr * dG_r_tt + h_uu_rt * dGt_tt
+    dGu_r_pp = h_uu_rr * dG_r_pp + h_uu_rt * dGt_pp
+
+    dGu_t_rr = (h_uu_rt * dG_r_rr + h_uu_tt * dGt_rr) * INV_R
+    dGu_t_rt = (h_uu_rt * dG_r_rt + h_uu_tt * dGt_rt) * INV_R
+    dGu_t_tt = (h_uu_rt * dG_r_tt + h_uu_tt * dGt_tt) * INV_R
+    dGu_t_pp = (h_uu_rt * dG_r_pp + h_uu_tt * dGt_pp) * INV_R
+
+    dGu_p_rp = 0.5 * h_uu_pp * dr_hpp
+    dGu_p_tp = 0.5 * h_uu_pp * dt_hpp
+
+    # \Delta\Gamma^i
+    Delta_r = (h_uu_rr * dGu_r_rr + 2.0 * INV_R * h_uu_rt * dGu_r_rt
+               + INV_R2 * h_uu_tt * dGu_r_tt + INV_R2 * INV_SIN2 * h_uu_pp * dGu_r_pp)
+    Delta_t = (h_uu_rr * dGu_t_rr + 2.0 * INV_R * h_uu_rt * dGu_t_rt
+               + INV_R2 * h_uu_tt * dGu_t_tt + INV_R2 * INV_SIN2 * h_uu_pp * dGu_t_pp)
+
+    # --- TENSOR DE RICCI CONFORME \bar{R}_{ij} REESCALONADO (EQ. 12) ---
+    def L_op(dr_f, dt_f, drr_f, drt_f, dtt_f):
+        return (h_uu_rr * drr_f
+                + 2.0 * INV_R * h_uu_rt * (drt_f - INV_R * dt_f)
+                + INV_R2 * h_uu_tt * (dtt_f + R * dr_f)
+                + INV_R2 * h_uu_pp * (R * dr_f + COT_TH * dt_f))
+
+    I_rr = (-0.5 * L_op(dr_hrr, dt_hrr, drr_hrr, drt_hrr, dtt_hrr)
+            + 2.0 * INV_R * h_uu_rt * (dr_hrt - INV_R * h_rt)
+            + INV_R2 * h_uu_tt * (2.0 * dt_hrt + h_rr - h_tt)
+            + INV_R2 * h_uu_pp * (h_rr - h_pp + 2.0 * COT_TH * h_rt))
+
+    # CORRIGIDO: 0.5 * h_rt * INV_SIN2 presente para cancelar com II_rt nos polos!
+    I_rt = (-0.5 * L_op(dr_hrt, dt_hrt, drr_hrt, drt_hrt, dtt_hrt)
+            - INV_R * h_uu_rt * (dr_hrr - dr_htt - (h_rr - h_tt) * INV_R)
+            - INV_R2 * h_uu_tt * (dt_hrr - dt_htt - 2.0 * h_rt)
+            + INV_R2 * h_uu_pp * (0.5 * h_rt * INV_SIN2 + COT_TH * (h_tt - h_pp)))
+
+    I_tt = (-0.5 * L_op(dr_htt, dt_htt, drr_htt, drt_htt, dtt_htt)
+            - 2.0 * INV_R * h_uu_rt * (dr_hrt - INV_R * h_rt)
+            - INV_R2 * h_uu_tt * (2.0 * dt_hrt + h_rr - h_tt)
+            + (COT_TH**2) * INV_R2 * h_uu_pp * (h_tt - h_pp))
+
+    I_pp = (-0.5 * L_op(dr_hpp, dt_hpp, drr_hpp, drt_hpp, dtt_hpp)
+            - INV_R2 * h_uu_pp * (h_rr - h_pp + 2.0 * COT_TH * h_rt + (COT_TH**2) * (h_tt - h_pp)))
+
+    II_rr = h_rr * dr_lamr + h_rt * dr_lamt
+    II_rt = 0.5 * (h_rr * INV_R * (dt_lamr - lam_t)
+                   + h_rt * INV_R * (dt_lamt + lam_r)
+                   + h_rt * dr_lamr + h_tt * dr_lamt)
+    II_tt = INV_R * (h_rt * (dt_lamr - lam_t) + h_tt * (dt_lamt + lam_r))
+    II_pp = h_pp * INV_R * (lam_r + COT_TH * lam_t)
+
+    III_rr = 0.5 * Delta_r * dr_hrr + 0.5 * Delta_t * (dt_hrr - 2.0 * h_rt)
+    III_rt = 0.5 * Delta_r * dr_hrt + 0.5 * Delta_t * (dt_hrt + h_rr - h_tt)
+    III_tt = 0.5 * Delta_r * dr_htt + 0.5 * Delta_t * (dt_htt + 2.0 * h_rt)
+    III_pp = 0.5 * Delta_r * dr_hpp + 0.5 * Delta_t * dt_hpp
+
+    g_pol = np.zeros((2, 2, Nr, N_th))
+    g_pol[0, 0] = h_uu_rr
+    g_pol[0, 1] = g_pol[1, 0] = INV_R * h_uu_rt
+    g_pol[1, 1] = INV_R2 * h_uu_tt
+
+    dGu_pol = np.zeros((2, 2, 2, Nr, N_th))
+    dGu_pol[0, 0, 0] = dGu_r_rr
+    dGu_pol[0, 0, 1] = dGu_pol[0, 1, 0] = dGu_r_rt
+    dGu_pol[0, 1, 1] = dGu_r_tt
+    dGu_pol[1, 0, 0] = dGu_t_rr
+    dGu_pol[1, 0, 1] = dGu_pol[1, 1, 0] = dGu_t_rt
+    dGu_pol[1, 1, 1] = dGu_t_tt
+
+    dGd_pol = np.zeros((2, 2, 2, Nr, N_th))
+    dGd_pol[0, 0, 0] = dG_r_rr
+    dGd_pol[0, 0, 1] = dGd_pol[0, 1, 0] = dG_r_rt
+    dGd_pol[0, 1, 1] = dG_r_tt
+    dGd_pol[1, 0, 0] = dG_t_rr
+    dGd_pol[1, 0, 1] = dGd_pol[1, 1, 0] = dG_t_rt
+    dGd_pol[1, 1, 1] = dG_t_tt
+
+    IV_pol = np.einsum('kl...,mki...,jml...->ij...', g_pol, dGu_pol, dGd_pol)
+    IV_pol += np.einsum('kl...,mkj...,iml...->ij...', g_pol, dGu_pol, dGd_pol)
+    IV_pol += np.einsum('kl...,mik...,mjl...->ij...', g_pol, dGu_pol, dGd_pol)
+
+    g_pp = INV_R2 * INV_SIN2 * h_uu_pp
+    IV_rr = IV_pol[0, 0] + g_pp * dGu_p_rp * (2.0 * dG_r_pp + dG_p_rp)
+    IV_rt = INV_R * (IV_pol[0, 1] + g_pp * (dGu_p_rp * dG_t_pp + dGu_p_tp * dG_r_pp + dGu_p_rp * dG_p_tp))
+    IV_tt = INV_R2 * (IV_pol[1, 1] + g_pp * dGu_p_tp * (2.0 * dG_t_pp + dG_p_tp))
+    IV_pp = (0.75 * h_uu_pp * (h_uu_rr * dr_hpp**2 + 2.0 * INV_R * h_uu_rt * dr_hpp * dt_hpp + INV_R2 * h_uu_tt * dt_hpp**2)
+             + INV_R2 * INV_SIN2 * g_pp * (dGu_r_pp * (2.0 * dG_p_rp + dG_r_pp) + dGu_t_pp * (2.0 * dG_p_tp + dG_t_pp)))
+
+    Rbar_rr = I_rr + II_rr + III_rr + IV_rr
+    Rbar_rt = I_rt + II_rt + III_rt + IV_rt
+    Rbar_tt = I_tt + II_tt + III_tt + IV_tt
+    Rbar_pp = I_pp + II_pp + III_pp + IV_pp
+
+    return (h_uu_rr, h_uu_rt, h_uu_tt, h_uu_pp,
+            dGu_r_rr, dGu_r_rt, dGu_r_tt, dGu_r_pp,
+            dGu_t_rr, dGu_t_rt, dGu_t_tt, dGu_t_pp,
+            Delta_r, Delta_t,
+            Rbar_rr, Rbar_rt, Rbar_tt, Rbar_pp,
+            dr_hrr, dt_hrr, dr_hrt, dt_hrt, dr_htt, dt_htt, dr_hpp, dt_hpp)
+
+# ---------------------------------------------------------
+# 6. MOTOR DE EVOLUÇÃO BSSN 2+1 (RHS) E VÍNCULO HAMILTONIANO
+# ---------------------------------------------------------
+def evaluate_rhs(t_val, state):
+    alpha, K, chi, h_rr, h_rt, h_tt, h_pp, a_rr, a_rt, a_tt, a_pp, lam_r, lam_t = state
+
+    _, _, _, _, _, _, _, _, _, _, _, bt_r, bt_t = solucao_exata_pure_gauge(t_val)
+
+    dr_al, dt_al, drr_al, drt_al, dtt_al = derivs_2d(alpha, bg=1.0, paridade='even')
+    dr_ch, dt_ch, drr_ch, drt_ch, dtt_ch = derivs_2d(chi,   bg=1.0, paridade='even')
+    dr_K = deriv_r(K, bg=0.0)[0]
+    dt_K = deriv_th(K, bg=0.0, paridade='even')[0]
+
+    dr_btr, dt_btr, drr_btr, drt_btr, dtt_btr = derivs_2d(bt_r, bg=0.0, paridade='even')
+    dr_btt, dt_btt, drr_btt, drt_btt, dtt_btt = derivs_2d(bt_t, bg=0.0, paridade='odd')
+
+    dr_arr = deriv_r(a_rr, bg=0.0)[0]
+    dt_arr = deriv_th(a_rr, bg=0.0, paridade='even')[0]
+    dr_art = deriv_r(a_rt, bg=0.0)[0]
+    dt_art = deriv_th(a_rt, bg=0.0, paridade='odd')[0]
+    dr_att = deriv_r(a_tt, bg=0.0)[0]
+    dt_att = deriv_th(a_tt, bg=0.0, paridade='even')[0]
+    dr_app = deriv_r(a_pp, bg=0.0)[0]
+    dt_app = deriv_th(a_pp, bg=0.0, paridade='even')[0]
+
+    (h_uu_rr, h_uu_rt, h_uu_tt, h_uu_pp,
+     dGu_r_rr, dGu_r_rt, dGu_r_tt, dGu_r_pp,
+     dGu_t_rr, dGu_t_rt, dGu_t_tt, dGu_t_pp,
+     Delta_r, Delta_t,
+     Rbar_rr, Rbar_rt, Rbar_tt, Rbar_pp,
+     dr_hrr, dt_hrr, dr_hrt, dt_hrt, dr_htt, dt_htt, dr_hpp, dt_hpp) = calcular_geometria(
+         h_rr, h_rt, h_tt, h_pp, lam_r, lam_t)
+
+    B_div = dr_btr + 2.0 * INV_R * bt_r + INV_R * dt_btt + COT_TH * INV_R * bt_t
+
+    # --- EQ. (9a): h_ij ---
+    dh_rr = (bt_r * dr_hrr + INV_R * bt_t * dt_hrr
+             + 2.0 * h_rr * dr_btr + 2.0 * h_rt * (dr_btt - INV_R * bt_t)
+             - (2.0 / 3.0) * h_rr * B_div - 2.0 * alpha * a_rr)
+
+    dh_rt = (bt_r * dr_hrt + INV_R * bt_t * dt_hrt
+             + h_rt * (INV_R * bt_r + dr_btr + INV_R * dt_btt)
+             + h_rr * INV_R * dt_btr + h_tt * (dr_btt - INV_R * bt_t)
+             - (2.0 / 3.0) * h_rt * B_div - 2.0 * alpha * a_rt)
+
+    dh_tt = (bt_r * dr_htt + INV_R * bt_t * dt_htt
+             + 2.0 * h_tt * INV_R * (bt_r + dt_btt) + 2.0 * h_rt * INV_R * dt_btr
+             - (2.0 / 3.0) * h_tt * B_div - 2.0 * alpha * a_tt)
+
+    dh_pp = (bt_r * dr_hpp + INV_R * bt_t * dt_hpp
+             + 2.0 * h_pp * INV_R * (bt_r + COT_TH * bt_t)
+             - (2.0 / 3.0) * h_pp * B_div - 2.0 * alpha * a_pp)
+
+    # --- EQ. (9c): \chi ---
+    dchi = bt_r * dr_ch + INV_R * bt_t * dt_ch + (2.0 / 3.0) * chi * (alpha * K - B_div)
+
+    # --- EQ. (9d): K ---
+    a_uu_rr = (h_uu_rr**2) * a_rr + 2.0 * h_uu_rr * h_uu_rt * a_rt + (h_uu_rt**2) * a_tt
+    a_uu_rt = h_uu_rr * h_uu_rt * a_rr + (h_uu_rr * h_uu_tt + h_uu_rt**2) * a_rt + h_uu_rt * h_uu_tt * a_tt
+    a_uu_tt = (h_uu_rt**2) * a_rr + 2.0 * h_uu_rt * h_uu_tt * a_rt + (h_uu_tt**2) * a_tt
+    a_uu_pp = (h_uu_pp**2) * a_pp
+
+    A2 = a_rr * a_uu_rr + 2.0 * a_rt * a_uu_rt + a_tt * a_uu_tt + a_pp * a_uu_pp
+
+    Lap_al = (h_uu_rr * drr_al + 2.0 * INV_R * h_uu_rt * drt_al + INV_R2 * h_uu_tt * dtt_al
+              + (INV_R * (h_uu_tt + h_uu_pp) - Delta_r) * dr_al
+              + (INV_R2 * (COT_TH * h_uu_pp - 2.0 * h_uu_rt) - Delta_t) * dt_al)
+
+    grad_al_ch = (h_uu_rr * dr_al * dr_ch
+                  + INV_R * h_uu_rt * (dr_al * dt_ch + dt_al * dr_ch)
+                  + INV_R2 * h_uu_tt * dt_al * dt_ch)
+
+    dK = (bt_r * dr_K + INV_R * bt_t * dt_K
+          + (1.0 / 3.0) * alpha * (K**2) + alpha * A2
+          - chi * Lap_al + 0.5 * grad_al_ch)
+
+    # --- EQ. (9b): a_ij ---
+    def hessian_conformal(dr_f, dt_f, drr_f, drt_f, dtt_f):
+        d_rr = drr_f - dGu_r_rr * dr_f - dGu_t_rr * dt_f
+        d_rt = INV_R * drt_f - INV_R2 * dt_f - INV_R * dGu_r_rt * dr_f - INV_R * dGu_t_rt * dt_f
+        d_tt = INV_R2 * dtt_f + INV_R * dr_f - INV_R2 * dGu_r_tt * dr_f - INV_R2 * dGu_t_tt * dt_f
+        d_pp = INV_R * dr_f + COT_TH * INV_R2 * dt_f - INV_R2 * INV_SIN2 * (dGu_r_pp * dr_f + dGu_t_pp * dt_f)
+        return d_rr, d_rt, d_tt, d_pp
+
+    dal_rr, dal_rt, dal_tt, dal_pp = hessian_conformal(dr_al, dt_al, drr_al, drt_al, dtt_al)
+    dch_rr, dch_rt, dch_tt, dch_pp = hessian_conformal(dr_ch, dt_ch, drr_ch, drt_ch, dtt_ch)
+
+    q_rr = 0.5 * alpha * dch_rr - (0.25 * alpha / chi) * (dr_ch**2) - dr_al * dr_ch - chi * dal_rr + alpha * chi * Rbar_rr
+    q_rt = (0.5 * alpha * dch_rt - (0.25 * alpha * INV_R / chi) * dr_ch * dt_ch
+            - 0.5 * INV_R * (dr_al * dt_ch + dt_al * dr_ch) - chi * dal_rt + alpha * chi * Rbar_rt)
+    q_tt = (0.5 * alpha * dch_tt - (0.25 * alpha * INV_R2 / chi) * (dt_ch**2)
+            - INV_R2 * dt_al * dt_ch - chi * dal_tt + alpha * chi * Rbar_tt)
+    q_pp = 0.5 * alpha * dch_pp - chi * dal_pp + alpha * chi * Rbar_pp
+
+    Q_tr = h_uu_rr * q_rr + 2.0 * h_uu_rt * q_rt + h_uu_tt * q_tt + h_uu_pp * q_pp
+    qTF_rr = q_rr - (1.0 / 3.0) * h_rr * Q_tr
+    qTF_rt = q_rt - (1.0 / 3.0) * h_rt * Q_tr
+    qTF_tt = q_tt - (1.0 / 3.0) * h_tt * Q_tr
+    qTF_pp = q_pp - (1.0 / 3.0) * h_pp * Q_tr
+
+    c_rr = h_uu_rr * (a_rr**2) + 2.0 * h_uu_rt * a_rr * a_rt + h_uu_tt * (a_rt**2)
+    c_rt = h_uu_rr * a_rr * a_rt + h_uu_rt * (a_rr * a_tt + a_rt**2) + h_uu_tt * a_rt * a_tt
+    c_tt = h_uu_rr * (a_rt**2) + 2.0 * h_uu_rt * a_rt * a_tt + h_uu_tt * (a_tt**2)
+    c_pp = h_uu_pp * (a_pp**2)
+
+    da_rr = (bt_r * dr_arr + INV_R * bt_t * dt_arr + 2.0 * a_rr * dr_btr + 2.0 * a_rt * (dr_btt - INV_R * bt_t)
+             + (alpha * K - (2.0 / 3.0) * B_div) * a_rr - 2.0 * alpha * c_rr + qTF_rr)
+    da_rt = (bt_r * dr_art + INV_R * bt_t * dt_art + a_rt * (INV_R * bt_r + dr_btr + INV_R * dt_btt)
+             + a_rr * INV_R * dt_btr + a_tt * (dr_btt - INV_R * bt_t)
+             + (alpha * K - (2.0 / 3.0) * B_div) * a_rt - 2.0 * alpha * c_rt + qTF_rt)
+    da_tt = (bt_r * dr_att + INV_R * bt_t * dt_att + 2.0 * a_tt * INV_R * (bt_r + dt_btt)
+             + 2.0 * a_rt * INV_R * dt_btr + (alpha * K - (2.0 / 3.0) * B_div) * a_tt - 2.0 * alpha * c_tt + qTF_tt)
+    da_pp = (bt_r * dr_app + INV_R * bt_t * dt_app + 2.0 * a_pp * INV_R * (bt_r + COT_TH * bt_t)
+             + (alpha * K - (2.0 / 3.0) * B_div) * a_pp - 2.0 * alpha * c_pp + qTF_pp)
+
+    # --- EQ. (9e): \lambda^r e \lambda^\theta ---
+    dr_lamr = deriv_r(lam_r, bg=0.0)[0]
+    dt_lamr = deriv_th(lam_r, bg=0.0, paridade='even')[0]
+    dr_lamt = deriv_r(lam_t, bg=0.0)[0]
+    dt_lamt = deriv_th(lam_t, bg=0.0, paridade='odd')[0]
+
+    dr_B = drr_btr + 2.0 * INV_R * dr_btr - 2.0 * INV_R2 * bt_r + INV_R * drt_btt - INV_R2 * dt_btt + COT_TH * INV_R * dr_btt - COT_TH * INV_R2 * bt_t
+    dt_B = drt_btr + 2.0 * INV_R * dt_btr + INV_R * dtt_btt + COT_TH * INV_R * dt_btt - INV_R * INV_SIN2 * bt_t
+
+    dlam_r = (bt_r * dr_lamr + INV_R * bt_t * dt_lamr - lam_r * dr_btr - INV_R * lam_t * dt_btr
+              + h_uu_rr * drr_btr
+              + 2.0 * INV_R * h_uu_rt * (drt_btr - dr_btt - INV_R * dt_btr + INV_R * bt_t)
+              + INV_R2 * h_uu_tt * (dtt_btr + R * dr_btr - 2.0 * dt_btt - bt_r)
+              + INV_R2 * h_uu_pp * (R * dr_btr + COT_TH * dt_btr - bt_r - 2.0 * COT_TH * bt_t)
+              + (2.0 / 3.0) * Delta_r * B_div + (1.0 / 3.0) * (h_uu_rr * dr_B + INV_R * h_uu_rt * dt_B)
+              - a_uu_rr * (2.0 * dr_al + 3.0 * alpha * dr_ch / chi)
+              - INV_R * a_uu_rt * (2.0 * dt_al + 3.0 * alpha * dt_ch / chi)
+              - (4.0 / 3.0) * alpha * (h_uu_rr * dr_K + INV_R * h_uu_rt * dt_K)
+              + 2.0 * alpha * (a_uu_rr * dGu_r_rr + 2.0 * INV_R * a_uu_rt * dGu_r_rt
+                               + INV_R2 * a_uu_tt * dGu_r_tt + INV_R2 * INV_SIN2 * a_uu_pp * dGu_r_pp))
+
+    dlam_t = (bt_r * dr_lamt + INV_R * bt_t * dt_lamt - lam_r * dr_btt - INV_R * lam_t * dt_btt
+              + INV_R * (lam_r * bt_t - bt_r * lam_t)
+              + h_uu_rr * drr_btt
+              + 2.0 * INV_R * h_uu_rt * (drt_btt + dr_btr - INV_R * dt_btt - INV_R * bt_r)
+              + INV_R2 * h_uu_tt * (dtt_btt + R * dr_btt + 2.0 * dt_btr - bt_t)
+              + INV_R2 * h_uu_pp * (R * dr_btt + COT_TH * dt_btt - (COT_TH**2) * bt_t)
+              + (2.0 / 3.0) * (R * Delta_t) * B_div + (1.0 / 3.0) * (h_uu_rt * dr_B + INV_R * h_uu_tt * dt_B)
+              - a_uu_rt * (2.0 * dr_al + 3.0 * alpha * dr_ch / chi)
+              - INV_R * a_uu_tt * (2.0 * dt_al + 3.0 * alpha * dt_ch / chi)
+              - (4.0 / 3.0) * alpha * (h_uu_rt * dr_K + INV_R * h_uu_tt * dt_K)
+              + 2.0 * alpha * (a_uu_rr * (R * dGu_t_rr) + 2.0 * a_uu_rt * dGu_t_rt
+                               + INV_R * a_uu_tt * dGu_t_tt + INV_R * INV_SIN2 * a_uu_pp * dGu_t_pp))
+
+    dalpha = np.zeros_like(alpha)
+
+    # Vínculo Hamiltoniano H (Eq. 13)
+    Rbar_scalar = h_uu_rr * Rbar_rr + 2.0 * h_uu_rt * Rbar_rt + h_uu_tt * Rbar_tt + h_uu_pp * Rbar_pp
+    Lap_ch = (h_uu_rr * drr_ch + 2.0 * INV_R * h_uu_rt * drt_ch + INV_R2 * h_uu_tt * dtt_ch
+              + (INV_R * (h_uu_tt + h_uu_pp) - Delta_r) * dr_ch
+              + (INV_R2 * (COT_TH * h_uu_pp - 2.0 * h_uu_rt) - Delta_t) * dt_ch)
+    grad_ch2 = h_uu_rr * (dr_ch**2) + 2.0 * INV_R * h_uu_rt * dr_ch * dt_ch + INV_R2 * h_uu_tt * (dt_ch**2)
+    HC = (2.0 / 3.0) * (K**2) - A2 + chi * Rbar_scalar + 2.0 * Lap_ch - (2.5 / chi) * grad_ch2
+
+    return [dalpha, dK, dchi, dh_rr, dh_rt, dh_tt, dh_pp, da_rr, da_rt, da_tt, da_pp, dlam_r, dlam_t], HC
+
+def aplicar_filtro_e_vinculos(state):
+    alpha, K, chi, h_rr, h_rt, h_tt, h_pp, a_rr, a_rt, a_tt, a_pp, lam_r, lam_t = state
+
+    # 1. Filtro espectral 2D suave nos modos de altíssima frequência
+    K = filtrar_campo_2d(K, bg=0.0, paridade='even')
+    chi = filtrar_campo_2d(chi, bg=1.0, paridade='even')
+    h_rr = filtrar_campo_2d(h_rr, bg=1.0, paridade='even')
+    h_rt = filtrar_campo_2d(h_rt, bg=0.0, paridade='odd')
+    h_tt = filtrar_campo_2d(h_tt, bg=1.0, paridade='even')
+    h_pp = filtrar_campo_2d(h_pp, bg=1.0, paridade='even')
+    a_rr = filtrar_campo_2d(a_rr, bg=0.0, paridade='even')
+    a_rt = filtrar_campo_2d(a_rt, bg=0.0, paridade='odd')
+    a_tt = filtrar_campo_2d(a_tt, bg=0.0, paridade='even')
+    a_pp = filtrar_campo_2d(a_pp, bg=0.0, paridade='even')
+    lam_r = filtrar_campo_2d(lam_r, bg=0.0, paridade='even')
+    lam_t = filtrar_campo_2d(lam_t, bg=0.0, paridade='odd')
+
+    # 2. Vínculo algébrico det(h_{ij}) = 1
+    det_h = (h_rr * h_tt - h_rt**2) * h_pp
+    scale_h = det_h**(-1.0 / 3.0)
+    h_rr *= scale_h
+    h_rt *= scale_h
+    h_tt *= scale_h
+    h_pp *= scale_h
+
+    # 3. Vínculo algébrico tr(a_{ij}) = 0
+    D_det = h_rr * h_tt - h_rt**2
+    tr_a = (h_tt / D_det) * a_rr - 2.0 * (h_rt / D_det) * a_rt + (h_rr / D_det) * a_tt + (1.0 / h_pp) * a_pp
+    a_rr -= (1.0 / 3.0) * h_rr * tr_a
+    a_rt -= (1.0 / 3.0) * h_rt * tr_a
+    a_tt -= (1.0 / 3.0) * h_tt * tr_a
+    a_pp -= (1.0 / 3.0) * h_pp * tr_a
+
+    return [alpha, K, chi, h_rr, h_rt, h_tt, h_pp, a_rr, a_rt, a_tt, a_pp, lam_r, lam_t]
+
+# ---------------------------------------------------------
+# 7. TESTE INSTANTÂNEO EM t = 0.25 (TODOS OS CAMPOS ATIVOS!)
+# ---------------------------------------------------------
+al_t, K_t, ch_t, hrr_t, hrt_t, htt_t, hpp_t, arr_t, art_t, att_t, app_t, _, _ = solucao_exata_pure_gauge(0.25)
+geom_t = calcular_geometria(hrr_t, hrt_t, htt_t, hpp_t, np.zeros_like(R), np.zeros_like(R))
+st_test = [al_t, K_t, ch_t, hrr_t, hrt_t, htt_t, hpp_t, arr_t, art_t, att_t, app_t, geom_t[12], R * geom_t[13]]
+rhs_test, HC_test = evaluate_rhs(0.25, st_test)
+print(f"[TESTE DE EQUAÇÕES EM t = 0.25] L2(HC) = {np.sqrt(np.mean(HC_test**2)):.3e} | max|Rbar_rt| = {np.max(np.abs(geom_t[15])):.3e}")
+
+# ---------------------------------------------------------
+# 8. INICIALIZAÇÃO E LOOP TEMPORAL RK4
+# ---------------------------------------------------------
+alpha0, K0, chi0, h_rr0, h_rt0, h_tt0, h_pp0, a_rr0, a_rt0, a_tt0, a_pp0, _, _ = solucao_exata_pure_gauge(0.0)
+geom0 = calcular_geometria(h_rr0, h_rt0, h_tt0, h_pp0, np.zeros_like(R), np.zeros_like(R))
+lam_r0 = geom0[12].copy()
+lam_t0 = (R * geom0[13]).copy()
+
+state = [alpha0, K0, chi0, h_rr0, h_rt0, h_tt0, h_pp0, a_rr0, a_rt0, a_tt0, a_pp0, lam_r0, lam_t0]
+
+t, niter = 0.0, 0
+Time_data, L2HC_data, Err_chi_data, Err_hrt_data = [], [], [], []
+t0_wall = time.time()
+
+while t <= tf + 1e-12:
+    rhs1, HC = evaluate_rhs(t, state)
+
+    if niter % idump == 0:
+        L2HC = np.sqrt(np.mean(HC**2))
+        _, _, chi_ex, _, h_rt_ex, *_ = solucao_exata_pure_gauge(t)
+        err_chi = np.max(np.abs(state[2] - chi_ex))
+        err_hrt = np.max(np.abs(state[4] - h_rt_ex))
+
+        Time_data.append(t)
+        L2HC_data.append(L2HC)
+        Err_chi_data.append(err_chi)
+        Err_hrt_data.append(err_hrt)
+
+        print(f"t = {t:6.3f} | L2(HC) = {L2HC:.3e} | max|err_chi| = {err_chi:.3e} | max|err_hrt| = {err_hrt:.3e}")
+
+        if np.isnan(L2HC) or L2HC > 1.0:
+            print(f"[ALERTA] Instabilidade detectada em t = {t:.3f}!")
+            break
+
+    s2 = [u + 0.5 * dt * k1 for u, k1 in zip(state, rhs1)]
+    rhs2, _ = evaluate_rhs(t + 0.5 * dt, s2)
+
+    s3 = [u + 0.5 * dt * k2 for u, k2 in zip(state, rhs2)]
+    rhs3, _ = evaluate_rhs(t + 0.5 * dt, s3)
+
+    s4 = [u + dt * k3 for u, k3 in zip(state, rhs3)]
+    rhs4, _ = evaluate_rhs(t + dt, s4)
+
+    state = [u + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+             for u, k1, k2, k3, k4 in zip(state, rhs1, rhs2, rhs3, rhs4)]
+    state = aplicar_filtro_e_vinculos(state)
+
+    t += dt
+    niter += 1
+
+print(f"Concluído em {time.time() - t0_wall:.2f}s!")
+
+# ---------------------------------------------------------
+# 9. PLOTAGEM DOS DIAGNÓSTICOS DO TESTE
+# ---------------------------------------------------------
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+axes[0].plot(Time_data, np.log10(np.maximum(L2HC_data, 1e-16)), 'k-', lw=2, label=r'$L_2(\mathcal{H})$')
+axes[0].set_title(f'Hamiltonian Constraint Violation\n$N_r={Nr}, N_\\theta={N_th}, L_0={L0}$', fontweight='bold')
+axes[0].set_xlabel('Time')
+axes[0].set_ylabel(r'$\log_{10}(L_2(\mathcal{H}))$')
+axes[0].grid(True, linestyle='--', alpha=0.6)
+axes[0].legend()
+
+axes[1].plot(Time_data, np.log10(np.maximum(Err_chi_data, 1e-16)), 'b-', lw=2, label=r'$\max|\chi_{\mathrm{num}} - \chi_{\mathrm{ex}}|$')
+axes[1].plot(Time_data, np.log10(np.maximum(Err_hrt_data, 1e-16)), 'r--', lw=2, label=r'$\max|h_{r\theta,\mathrm{num}} - h_{r\theta,\mathrm{ex}}|$')
+axes[1].set_title('Exact Analytical Error (Pure Gauge Wave)', fontweight='bold')
+axes[1].set_xlabel('Time')
+axes[1].set_ylabel(r'$\log_{10}(\mathrm{Error})$')
+axes[1].grid(True, linestyle='--', alpha=0.6)
+axes[1].legend()
+
+plt.tight_layout()
+plt.savefig(os.path.join(pasta_resultados, 'PureGauge_2D_Validation.png'), dpi=300)
+plt.show()
